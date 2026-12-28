@@ -66,7 +66,7 @@ public class RagIndexService {
         }
 
         // 指纹检测：如未变化过则跳过重建
-        String currentSha = row.getContentUrl();
+        String currentSha = row.getContentSha256();
         String currentEtag = row.getContentEtag();
         if (isUpToDate(postId, currentSha, currentEtag)) {
             log.info("Post {} already indexed with same fingerprint, skip", postId);

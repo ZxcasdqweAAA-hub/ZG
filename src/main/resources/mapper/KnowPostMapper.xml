@@ -98,7 +98,7 @@
             u.tags_json AS authorTagJson,
             p.publish_time AS publishTime,
             p.is_top AS isTop
-        FROM know_post p
+        FROM know_posts p
         join users u on p.creator_id = u.id
         WHERE p.status = 'published' AND p.visible = 'public'
         ORDER BY p.publish_time DESC

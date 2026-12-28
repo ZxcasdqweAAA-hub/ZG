@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.study.zhiguang.cache.hotkey.HotKeyDetector;
+import com.study.zhiguang.cache.config.CacheProperties;
 import com.study.zhiguang.counter.service.CounterService;
 import com.study.zhiguang.knowpost.api.dto.FeedItemResponse;
 import com.study.zhiguang.knowpost.api.dto.FeedPageResponse;
@@ -23,6 +24,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ThreadLocalRandom;
 
 @Service
@@ -35,6 +37,7 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
     private final Cache<String, FeedPageResponse> feedPublicCache;
     private final Cache<String, FeedPageResponse> feedMineCache;
     private final HotKeyDetector hotKey;
+    private final CacheProperties cacheProperties;
     private static final Logger log = LoggerFactory.getLogger(KnowPostFeedServiceImpl.class);
     private static final int LAYOUT_VER = 1;
     private final ConcurrentHashMap<String, Object> singleFlight = new ConcurrentHashMap<>();
@@ -58,7 +61,8 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
             CounterService counterService,
             @Qualifier("feedPublicCache") Cache<String, FeedPageResponse> feedPublicCache,
             @Qualifier("feedMineCache") Cache<String, FeedPageResponse> feedMineCache,
-            HotKeyDetector hotKey
+            HotKeyDetector hotKey,
+            CacheProperties cacheProperties
     ) {
         this.mapper = mapper;
         this.redis = redis;
@@ -67,6 +71,7 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
         this.feedPublicCache = feedPublicCache;
         this.feedMineCache = feedMineCache;
         this.hotKey = hotKey;
+        this.cacheProperties = cacheProperties;
     }
 
     /**
@@ -98,11 +103,13 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
         long hourSlot = System.currentTimeMillis() / 3600000L;
         String idsKey = "feed:public:ids:" + safeSize + ":" + hourSlot + ":" + safePage;
         String hasMoreKey = "feed:public:ids:" + safeSize + ":" + hourSlot + ":" + safePage + ":hasMore";
+        String pageHotKey = "feed:public:page:" + safeSize + ":" + hourSlot + ":" + safePage;
 
         // L1: 先从本地缓存拿数据，高并发时抗 80% 流量
         FeedPageResponse local = feedPublicCache.getIfPresent(localPageKey);
 
         if (local != null && local.items() != null) {
+            recordPageHotKeyAndExtendTtl(pageHotKey, localPageKey, idsKey, hourSlot, local.items());
             //对返回列表中的每个条目进行热度统计
             for (FeedItemResponse item : local.items()) {
                 recordItemHotKey(item.id());
@@ -117,6 +124,7 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
         FeedPageResponse fromCache = assembleFromCache(idsKey, hasMoreKey, safePage, safeSize, currentUserIdNullable);
         if (fromCache != null) {
             feedPublicCache.put(localPageKey, fromCache);
+            recordPageHotKeyAndExtendTtl(pageHotKey, localPageKey, idsKey, hourSlot, fromCache.items());
             if (fromCache.items() != null) {
                 for (FeedItemResponse item : fromCache.items()) {
                     recordItemHotKey(item.id());
@@ -138,6 +146,7 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
 
             if (again != null) {
                 feedPublicCache.put(localPageKey, again);
+                recordPageHotKeyAndExtendTtl(pageHotKey, localPageKey, idsKey, hourSlot, again.items());
                 // 对返回列表中的每个条目进行热度统计
                 if (again.items() != null) {
                     for (FeedItemResponse item : again.items()) {
@@ -169,6 +178,7 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
             // 写入片段缓存与本地缓存
             writeCaches(localPageKey, idsKey, hasMoreKey, safeSize, rows, items, hasMore, frTtl);
             feedPublicCache.put(localPageKey, respForCache);
+            applyLocalPageTtl(localPageKey, hotKey.ttlForPublic(localPublicTtl(), pageHotKey));
 
             // 返回时覆盖用户维度状态，不写回缓存
             List<FeedItemResponse> enriched = enrich(items, currentUserIdNullable);
@@ -199,6 +209,47 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
         if (itemTtl < target) {
             redis.expire(itemKey, Duration.ofSeconds(target));
         }
+    }
+
+    /**
+     * 记录公共页面热度，并同步延长本地完整页和 Redis IDs 骨架的 TTL。
+     */
+    private void recordPageHotKeyAndExtendTtl(String pageHotKey, String localPageKey, String idsKey,
+                                              long hourSlot, List<FeedItemResponse> items) {
+        hotKey.record(pageHotKey);
+
+        int redisTarget = hotKey.ttlForPublic(60, pageHotKey);
+        Long idsTtl = redis.getExpire(idsKey);
+        if (idsTtl != null && idsTtl >= 0 && idsTtl < redisTarget) {
+            redis.expire(idsKey, Duration.ofSeconds(redisTarget));
+        }
+
+        if (items != null) {
+            for (FeedItemResponse item : items) {
+                String indexKey = "feed:public:index:" + item.id() + ":" + hourSlot;
+                Long indexTtl = redis.getExpire(indexKey);
+                if (indexTtl != null && indexTtl >= 0 && indexTtl < redisTarget) {
+                    redis.expire(indexKey, Duration.ofSeconds(redisTarget));
+                }
+            }
+        }
+
+//        int localTarget = hotKey.ttlForPublic(localPublicTtl(), pageHotKey);
+//        applyLocalPageTtl(localPageKey, localTarget);
+    }
+
+    private int localPublicTtl() {
+        return cacheProperties.getL2().getPublicCfg().getTtlSeconds();
+    }
+
+    private void applyLocalPageTtl(String localPageKey, int targetSeconds) {
+        feedPublicCache.policy().expireVariably().ifPresent(policy -> {
+            long currentNanos = policy.getExpiresAfter(localPageKey, TimeUnit.NANOSECONDS).orElse(0L);
+            long targetNanos = TimeUnit.SECONDS.toNanos(targetSeconds);
+            if (currentNanos < targetNanos) {
+                policy.setExpiresAfter(localPageKey, targetNanos, TimeUnit.NANOSECONDS);
+            }
+        });
     }
 
     /**
@@ -357,7 +408,7 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
             // 反向索引：按小时为每个内容建立“页面引用关系”，支持内容更新时快速定位受影响页面
             long hourSlot = System.currentTimeMillis() / 3600000L;
             String idxKey = "feed:public:index:" + it.id() + ":" + hourSlot;
-            redis.opsForSet().add(idxKey, pageKey);
+            redis.opsForSet().add(idxKey, "local|" + pageKey, "ids|" + idsKey);
             redis.expire(idxKey, frTtl);
 
             try {

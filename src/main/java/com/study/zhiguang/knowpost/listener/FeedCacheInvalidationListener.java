@@ -87,6 +87,12 @@ public class FeedCacheInvalidationListener {
             }
 
             for (String key : keys) {
+                if (key == null || key.startsWith("ids|")) {
+                    continue;
+                }
+                if (key.startsWith("local|")) {
+                    key = key.substring("local|".length());
+                }
                 FeedPageResponse local = feedPublicCache.getIfPresent(key);
                 if (local != null) {
                     FeedPageResponse updatedLocal = adjustPageCounts(local, eid, metric, delta, true);

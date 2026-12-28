@@ -1,26 +1,30 @@
 package com.study.zhiguang.knowpost.service.impl;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.study.zhiguang.counter.service.UserCounterService;
+import com.study.zhiguang.knowpost.service.KnowPostService;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.github.benmanes.caffeine.cache.Cache;
-import com.study.zhiguang.cache.hotkey.HotKeyDetector;
 import com.study.zhiguang.common.exception.BusinessException;
 import com.study.zhiguang.common.exception.ErrorCode;
-import com.study.zhiguang.counter.service.CounterService;
-import com.study.zhiguang.counter.service.UserCounterService;
-import com.study.zhiguang.knowpost.api.dto.KnowPostDetailResponse;
 import com.study.zhiguang.knowpost.id.SnowflakeIdGenerator;
 import com.study.zhiguang.knowpost.mapper.KnowPostMapper;
 import com.study.zhiguang.knowpost.model.KnowPost;
 import com.study.zhiguang.knowpost.model.KnowPostDetailRow;
-import com.study.zhiguang.knowpost.service.KnowPostService;
-import com.study.zhiguang.llm.rag.RagIndexService;
+import com.study.zhiguang.knowpost.api.dto.KnowPostDetailResponse;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.study.zhiguang.counter.service.CounterService;
+import com.study.zhiguang.knowpost.cache.KnowPostCacheInvalidator;
+import com.study.zhiguang.knowpost.event.KnowPostCacheInvalidationEvent;
 import com.study.zhiguang.storage.config.OssProperties;
+import com.study.zhiguang.llm.rag.RagIndexService;
+import com.study.zhiguang.relation.outbox.OutboxMapper;
+import com.study.zhiguang.cache.hotkey.HotKeyDetector;
 import jakarta.annotation.Resource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -51,6 +55,9 @@ public class KnowPostServiceImpl implements KnowPostService {
     private static final int DETAIL_LAYOUT_VER = 1;
     private final ConcurrentHashMap<String, Object> singleFlight = new ConcurrentHashMap<>();
     private final RagIndexService ragIndexService;
+    private final OutboxMapper outboxMapper;
+    private final KnowPostCacheInvalidator cacheInvalidator;
+    private final ApplicationEventPublisher eventPublisher;
 
     // 手动编写构造器，Spring的@Qualifier直接标注在参数上（核心）
     public KnowPostServiceImpl(
@@ -63,7 +70,10 @@ public class KnowPostServiceImpl implements KnowPostService {
             StringRedisTemplate redis,
             @Qualifier("knowPostDetailCache") Cache<String, KnowPostDetailResponse> knowPostDetailCache,
             HotKeyDetector hotKey,
-            RagIndexService ragIndexService
+            RagIndexService ragIndexService,
+            OutboxMapper outboxMapper,
+            KnowPostCacheInvalidator cacheInvalidator,
+            ApplicationEventPublisher eventPublisher
     ) {
         this.mapper = mapper;
         this.idGen = idGen;
@@ -75,13 +85,14 @@ public class KnowPostServiceImpl implements KnowPostService {
         this.knowPostDetailCache = knowPostDetailCache; // 带@Qualifier的参数赋值
         this.hotKey = hotKey;
         this.ragIndexService = ragIndexService;
+        this.outboxMapper = outboxMapper;
+        this.cacheInvalidator = cacheInvalidator;
+        this.eventPublisher = eventPublisher;
     }
-
     /**
      * 创建草稿并返回新 ID。
      */
     @Transactional
-    @Override
     public long createDraft(long creatorId) {
         long id = idGen.nextId();
         Instant now = Instant.now();
@@ -103,9 +114,8 @@ public class KnowPostServiceImpl implements KnowPostService {
      * 确认内容上传（写入 objectKey、etag、大小、校验和，并生成公共 URL）。
      */
     @Transactional
-    @Override
     public void confirmContent(long creatorId, long id, String objectKey, String etag, Long size, String sha256) {
-        //缓存双删
+        // 缓存双删
         invalidateCache(id);
 
         KnowPost post = KnowPost.builder()
@@ -118,13 +128,13 @@ public class KnowPostServiceImpl implements KnowPostService {
                 .contentUrl(publicUrl(objectKey))
                 .updateTime(Instant.now())
                 .build();
-        int updated = mapper.updateContent(post);
 
+        int updated = mapper.updateContent(post);
         if (updated == 0) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "草稿不存在或无权限");
         }
 
-        invalidateCache(id);
+        publishDelayedInvalidation(id);
 
         // 触发一次预索引（草稿阶段可能因可见性/状态被跳过）
         try {
@@ -132,16 +142,6 @@ public class KnowPostServiceImpl implements KnowPostService {
         } catch (Exception e) {
             log.warn("Pre-index after content confirm failed, post {}: {}", id, e.getMessage());
         }
-
-    }
-
-
-    private void invalidateCache(long id) {
-        String pageKey = "knowpost:detail:" + id + ":v" + DETAIL_LAYOUT_VER;
-
-        redis.delete(pageKey);
-
-        knowPostDetailCache.invalidate(pageKey);
     }
 
     /**
@@ -171,20 +171,42 @@ public class KnowPostServiceImpl implements KnowPostService {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "草稿不存在或无权限");
         }
 
-        invalidateCache(id);
+        // 元数据变更后写入 Outbox 事件，驱动搜索索引更新
+        try {
+            long outId = idGen.nextId();
+            String payload = objectMapper.writeValueAsString(Map.of("entity", "knowpost", "op", "upsert", "id", id));
+            outboxMapper.insert(outId, "knowpost", id, "KnowPostMetadataUpdated", payload);
+        } catch (Exception e) {
+            log.warn("Outbox event after metadata update failed, post {}: {}", id, e.getMessage());
+        }
+
+        publishDelayedInvalidation(id);
     }
 
-
+    /**
+     * 发布草稿，设置状态与发布时间。
+     */
     @Transactional
     public void publish(long creatorId, long id) {
+        invalidateCache(id);
         int updated = mapper.publish(id, creatorId);
 
         if (updated == 0) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "草稿不存在或无权限");
         }
+        publishDelayedInvalidation(id);
         try {
             userCounterService.incrementPosts(creatorId, 1);
         } catch (Exception ignored) {}
+
+        // 写入 Outbox 事件，驱动搜索索引增量更新
+        try {
+            long outId = idGen.nextId();
+            String payload = objectMapper.writeValueAsString(Map.of("entity", "knowpost", "op", "upsert", "id", id));
+            outboxMapper.insert(outId, "knowpost", id, "KnowPostPublished", payload);
+        } catch (Exception e) {
+            log.warn("Outbox event after publish failed, post {}: {}", id, e.getMessage());
+        }
 
         // 发布成功后触发一次预索引，减少首次问答冷启动
         try {
@@ -206,7 +228,8 @@ public class KnowPostServiceImpl implements KnowPostService {
         if (updated == 0) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "草稿不存在或无权限");
         }
-        invalidateCache(id);
+
+        publishDelayedInvalidation(id);
     }
 
     /**
@@ -226,9 +249,8 @@ public class KnowPostServiceImpl implements KnowPostService {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "草稿不存在或无权限");
         }
 
-        invalidateCache(id);
+        publishDelayedInvalidation(id);
     }
-
 
     /**
      * 软删除。
@@ -242,25 +264,69 @@ public class KnowPostServiceImpl implements KnowPostService {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "草稿不存在或无权限");
         }
 
-        invalidateCache(id);
+        // 写入 Outbox 事件，驱动搜索索引软删
+        try {
+            long outId = idGen.nextId();
+            String payload = objectMapper.writeValueAsString(Map.of("entity", "knowpost", "op", "delete", "id", id));
+            outboxMapper.insert(outId, "knowpost", id, "KnowPostDeleted", payload);
+        } catch (Exception e) {
+            log.warn("Outbox event after delete failed, post {}: {}", id, e.getMessage());
+        }
+
+        publishDelayedInvalidation(id);
+    }
+
+    private boolean isValidVisible(String visible) {
+        if (visible == null) {
+            return false;
+        }
+
+        return switch (visible) {
+            case "public", "followers", "school", "private", "unlisted" -> true;
+            default -> false;
+        };
+    }
+
+    private String toJsonOrNull(List<String> list) {
+        if (list == null) {
+            return null;
+        }
+
+        try {
+            return objectMapper.writeValueAsString(list);
+        } catch (JsonProcessingException e) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "JSON 处理失败");
+        }
+    }
+
+    private String publicUrl(String objectKey) {
+        String publicDomain = ossProperties.getPublicDomain();
+
+        if (publicDomain != null && !publicDomain.isBlank()) {
+            return publicDomain.replaceAll("/$", "") + "/" + objectKey;
+        }
+
+        return "https://" + ossProperties.getBucket() + "." + ossProperties.getEndpoint() + "/" + objectKey;
     }
 
     /**
-     * 获取知文详情（含作者信息、图片列表）
+     * 获取知文详情（含作者信息、图片列表）。
+     * <p>
      * 流程：
-     * 1、尝试获取redis缓存
-     * 2、若缓存命中，直接返回（同时叠加实时计数和用户状态）
-     * 3、若缓存未命中，使用SingleFlight 锁机制防止缓存击穿
-     * 4、双重检查锁再次检查缓存
-     * 5、回源访问数据库
-     * 6、校验内容状态与访问权限
-     * 7、组装数据并且写入redis缓存 （随机过期时间和热点自动清理）
-     * 8、返回最终结果
-     * @param id 知文 id
+     * 1. 尝试读取 Redis 缓存。
+     * 2. 若缓存命中，直接返回（需叠加实时计数与用户状态）。
+     * 3. 若缓存未命中，使用 SingleFlight 锁机制防止缓存击穿。
+     * 4. 锁内再次检查缓存（双重检查）。
+     * 5. 若仍未命中，回源查询数据库。
+     * 6. 校验内容状态与访问权限。
+     * 7. 组装数据并写入 Redis 缓存（带随机过期时间与热点自动延期）。
+     * 8. 返回最终结果（叠加用户维度状态）。
+     * </p>
+     *
+     * @param id 知文 ID
      * @param currentUserIdNullable 当前用户 ID（可空，用于判断权限与点赞状态）
      * @return 知文详情响应
      */
-    @Override
     @Transactional(readOnly = true)
     public KnowPostDetailResponse getDetail(long id, Long currentUserIdNullable) {
         // 1. 构造缓存 Key：knowpost:detail:{id}:v{version}
@@ -303,7 +369,6 @@ public class KnowPostServiceImpl implements KnowPostService {
                 return resp;
             }
 
-            //5. 数据库回源查询
             // 5. 数据库回源查询
             KnowPostDetailRow row = mapper.findDetailById(id);
 
@@ -356,8 +421,8 @@ public class KnowPostServiceImpl implements KnowPostService {
                     row.getPublishTime()
             );
 
-            //9. 写入redis缓存
-            try{
+            // 9. 写入 Redis 缓存
+            try {
                 String json = objectMapper.writeValueAsString(resp);
                 int baseTtl = 60;
                 // 增加随机抖动（Jitter），防止大量缓存同时过期（雪崩）
@@ -365,6 +430,7 @@ public class KnowPostServiceImpl implements KnowPostService {
                 // 根据热度检测结果动态调整 TTL，热点内容缓存时间更长
                 int target = hotKey.ttlForPublic(baseTtl, pageKey);
                 redis.opsForValue().set(pageKey, json, Duration.ofSeconds(Math.max(target, baseTtl + jitter)));
+
                 // L1 填充
                 knowPostDetailCache.put(pageKey, resp);
 
@@ -500,38 +566,14 @@ public class KnowPostServiceImpl implements KnowPostService {
         }
     }
 
-    private String publicUrl(String objectKey) {
-        String publicDomain = ossProperties.getPublicDomain();
-
-        if (publicDomain != null && !publicDomain.isBlank()) {
-            return publicDomain.replaceAll("/$", "") + "/" + objectKey;
-        }
-
-        return "https://" + ossProperties.getBucket() + "." + ossProperties.getEndpoint() + "/" + objectKey;
+    private void invalidateCache(long id) {
+        cacheInvalidator.invalidate(id);
     }
 
-    private String toJsonOrNull(List<String> list) {
-        if (list == null) {
-            return null;
-        }
-
-        try {
-            return objectMapper.writeValueAsString(list);
-        } catch (JsonProcessingException e) {
-            throw new BusinessException(ErrorCode.BAD_REQUEST, "JSON 处理失败");
-        }
+    private void publishDelayedInvalidation(long id) {
+        eventPublisher.publishEvent(new KnowPostCacheInvalidationEvent(id));
     }
 
-    private boolean isValidVisible(String visible) {
-        if (visible == null) {
-            return false;
-        }
-
-        return switch (visible) {
-            case "public", "followers", "school", "private", "unlisted" -> true;
-            default -> false;
-        };
-    }
     private List<String> parseStringArray(String json) {
         if (json == null || json.isBlank()) return Collections.emptyList();
         try {

@@ -4,7 +4,7 @@ package com.study.zhiguang.cache.hotkey;
 import com.study.zhiguang.cache.config.CacheProperties;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
-
+import com.google.common.cache.Cache;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;

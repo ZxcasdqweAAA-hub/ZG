@@ -2,12 +2,16 @@ package com.study.zhiguang.cache.config;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.Expiry;
 import com.study.zhiguang.knowpost.api.dto.FeedPageResponse;
 import com.study.zhiguang.knowpost.api.dto.KnowPostDetailResponse;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.scheduling.TaskScheduler;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 import java.time.Duration;
+import java.util.concurrent.TimeUnit;
 /*
 本地缓存配置
 用于在应用进程内缓存分页结果，降低数据库与下游服务压力
@@ -25,10 +29,37 @@ public class CacheConfig {
      */
     @Bean("feedPublicCache")
     public Cache<String, FeedPageResponse> feedPublicCache(CacheProperties props) {
+        long baseTtlNanos = TimeUnit.SECONDS.toNanos(props.getL2().getPublicCfg().getTtlSeconds());
         return Caffeine.newBuilder()
                 .maximumSize(props.getL2().getPublicCfg().getMaxSize())
-                .expireAfterWrite(Duration.ofSeconds(props.getL2().getPublicCfg().getTtlSeconds()))
+                .expireAfter(new Expiry<String, FeedPageResponse>() {
+                    @Override
+                    public long expireAfterCreate(String key, FeedPageResponse value, long currentTime) {
+                        return baseTtlNanos;
+                    }
+
+                    @Override
+                    public long expireAfterUpdate(String key, FeedPageResponse value, long currentTime, long currentDuration) {
+                        return currentDuration;
+                    }
+
+                    @Override
+                    public long expireAfterRead(String key, FeedPageResponse value, long currentTime, long currentDuration) {
+                        return currentDuration;
+                    }
+                })
                 .build();
+    }
+
+    @Bean("knowPostCacheInvalidationScheduler")
+    public TaskScheduler knowPostCacheInvalidationScheduler(CacheProperties props) {
+        ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setPoolSize(Math.max(1, props.getInvalidation().getPoolSize()));
+        scheduler.setThreadNamePrefix("knowpost-cache-invalidation-");
+        scheduler.setDaemon(true);
+        scheduler.setWaitForTasksToCompleteOnShutdown(false);
+        scheduler.initialize();
+        return scheduler;
     }
     /**
      * 我的信息流（个人主页/我的发布等）分页缓存。

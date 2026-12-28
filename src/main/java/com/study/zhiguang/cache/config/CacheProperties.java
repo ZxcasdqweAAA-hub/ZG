@@ -15,6 +15,9 @@ public class CacheProperties {
     // 热点 Key 识别与扩展策略配置。
     private Hotkey hotkey = new Hotkey();
 
+    // 文章写入后的延迟二次缓存失效配置。
+    private Invalidation invalidation = new Invalidation();
+
     @Data
     public static class L2 {
         // 公共信息流缓存配置。
@@ -79,5 +82,14 @@ public class CacheProperties {
 
         // 高热度额外延长 TTL（秒）。
         private int extendHighSeconds = 120;
+    }
+
+    @Data
+    public static class Invalidation {
+        // 数据库事务提交后，第二次删除缓存的延迟时间。
+        private long delayMs = 500;
+
+        // 延迟删除调度器线程数。
+        private int poolSize = 2;
     }
 }

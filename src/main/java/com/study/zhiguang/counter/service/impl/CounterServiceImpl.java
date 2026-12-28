@@ -165,7 +165,7 @@ public class CounterServiceImpl implements CounterService {
                     long sum = bitCountShardsPipeline(m, entityType, entityId);
                     writeInt32BE(newSds, idx * CounterSchema.FIELD_SIZE, sum);
                     result.put(m, sum);
-                    rebuildFields.add(String.valueOf(sum));
+                    rebuildFields.add(String.valueOf(idx));
                 }
                 setRaw(sdsKey, newSds);
                 if (!rebuildFields.isEmpty()) {

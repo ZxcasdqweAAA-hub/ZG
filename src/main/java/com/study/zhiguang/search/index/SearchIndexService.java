@@ -14,6 +14,7 @@ import com.study.zhiguang.knowpost.model.KnowPostFeedRow;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.annotation.DependsOn;
 import org.springframework.stereotype.Service;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
@@ -34,6 +35,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 @Service
+@DependsOn("searchIndexInitializer")
 @RequiredArgsConstructor
 public class SearchIndexService {
 

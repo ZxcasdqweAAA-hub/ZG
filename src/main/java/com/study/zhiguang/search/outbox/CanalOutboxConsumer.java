@@ -17,7 +17,7 @@ import java.util.List;
  * 搜索索引的 Outbox 消费者：监听 canal-outbox，驱动 ES 索引的增量更新。
  * 仅处理 entity=knowpost 的 upsert 与软删。
  */
-@Service
+@Service("searchCanalOutboxConsumer")
 @RequiredArgsConstructor
 public class CanalOutboxConsumer {
 

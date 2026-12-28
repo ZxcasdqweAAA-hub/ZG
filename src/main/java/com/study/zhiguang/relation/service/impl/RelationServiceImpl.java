@@ -9,7 +9,6 @@ import com.study.zhiguang.relation.service.RelationService;
 import com.study.zhiguang.user.domain.User;
 import com.study.zhiguang.user.mapper.UserMapper;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -32,7 +31,6 @@ public class RelationServiceImpl implements RelationService {
     private final RelationMapper mapper;
     private final OutboxMapper outboxMapper;
     private final StringRedisTemplate redis;
-    private final DefaultRedisScript<Long> tokenScript;
     private final ObjectMapper objectMapper;
     private final UserMapper userMapper;
 
@@ -45,20 +43,12 @@ public class RelationServiceImpl implements RelationService {
         this.outboxMapper = outboxMapper;
         this.redis = redis;
         this.objectMapper = objectMapper;
-        this.tokenScript = new DefaultRedisScript<>();
-        this.tokenScript.setResultType(Long.class);
-        this.tokenScript.setScriptText(TOKEN_BUCKET_LUA);
         this.userMapper = userMapper;
     }
 
     @Override
     @Transactional
     public boolean follow(long fromUserId, long toUserId) {
-        Long ok = redis.execute(tokenScript, List.of("rl:follow:" + fromUserId), "100", "1");
-        if (ok == 0L) {
-            return false;
-        }
-
         long id = ThreadLocalRandom.current().nextLong(Long.MAX_VALUE);
         int inserted = mapper.insertFollowing(id, fromUserId, toUserId, 1);
 
@@ -337,23 +327,4 @@ public class RelationServiceImpl implements RelationService {
         return "uf:fans:" + userId;
     }
 
-    private static final String TOKEN_BUCKET_LUA = """
-            
-            local key = KEYS[1]
-            local capacity = tonumber(ARGV[1])
-            local rate = tonumber(ARGV[2])
-            local now = redis.call('TIME')[1]
-            local last = redis.call('HGET', key, 'last')
-            local tokens = redis.call('HGET', key, 'tokens')
-            if not last then last = now; tokens = capacity end
-            local elapsed = tonumber(now) - tonumber(last)
-            local add = elapsed * rate
-            tokens = math.min(capacity, tonumber(tokens) + add)
-            if tokens < 1 then redis.call('HSET', key, 'last', now); redis.call('HSET', key, 'tokens', tokens); return 0 end
-            tokens = tokens - 1
-            redis.call('HSET', key, 'last', now)
-            redis.call('HSET', key, 'tokens', tokens)
-            redis.call('PEXPIRE', key, 60000)
-            return 1
-            """;
 }
